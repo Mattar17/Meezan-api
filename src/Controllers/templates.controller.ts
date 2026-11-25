@@ -15,6 +15,7 @@ import {
   convertDocxToPdf,
   convertDocxToHtml,
   normalizeArabicKey,
+  createDocxFromTextOrHtml,
 } from "../Services/docxService.js";
 
 // Prevent Handlebars from throwing "Missing helper" when malformed tags like {{اسم _ المحامي}} are encountered
@@ -1343,6 +1344,11 @@ export async function GenerateDocument(req: AuthRequest, res: Response) {
     let finalHtml: string | undefined = undefined;
 
     const isPreview = req.query.preview === "true" || body.preview === true;
+    const exportPdf =
+      req.query.exportPdf === "true" ||
+      body.exportPdf === true ||
+      body.format === "pdf" ||
+      req.query.format === "pdf";
 
     // Process lawyer logo (uploaded from device or picked from saved logos)
     let logoBuffer: Buffer | null = null;
@@ -1505,22 +1511,27 @@ export async function GenerateDocument(req: AuthRequest, res: Response) {
       filledDocxBuffer = fillDocxTemplate(masterBuffer, formValues);
       filledDocxBase64 = `data:application/vnd.openxmlformats-officedocument.wordprocessingml.document;base64,${filledDocxBuffer.toString("base64")}`;
 
-      // 2. Convert to pristine vector PDF
-      pdfBuffer = await convertDocxToPdf(filledDocxBuffer, { docTitle: template.title });
+      // Convert to HTML for visual preview and editing
+      finalHtml = await convertDocxToHtml(filledDocxBuffer, template.title);
 
       if (isPreview) {
         return res.status(200).json({
           success: true,
           message: "تم توليد معاينة المستند بنجاح (Word Engine)",
-          pdfBase64: `data:application/pdf;base64,${pdfBuffer.toString("base64")}`,
           docxBase64: filledDocxBase64,
+          html: finalHtml,
           data: {
             templateId: template.id,
             title: template.title,
-            pdfBase64: `data:application/pdf;base64,${pdfBuffer.toString("base64")}`,
             docxBase64: filledDocxBase64,
+            html: finalHtml,
           },
         });
+      }
+
+      // If PDF export was explicitly requested, convert filled docx to vector PDF
+      if (exportPdf) {
+        pdfBuffer = await convertDocxToPdf(filledDocxBuffer, { docTitle: template.title });
       }
 
     } else if (hasMasterPdf && !hasCustomHtml) {
@@ -1541,7 +1552,6 @@ export async function GenerateDocument(req: AuthRequest, res: Response) {
       }
 
       const masterBuffer = Buffer.from(await fileBlob.arrayBuffer());
-
       const coordinates = body.coordinates || (Array.isArray(body.placeholders) ? body.placeholders : undefined);
       const replacements = body.replacements;
 
@@ -1554,23 +1564,36 @@ export async function GenerateDocument(req: AuthRequest, res: Response) {
         logoBuffer,
       });
 
+      // Also generate a Word DOCX representation
+      try {
+        const textContent = Object.entries(formValues)
+          .map(([k, v]) => `${k}: ${v}`)
+          .join("\n\n");
+        filledDocxBuffer = createDocxFromTextOrHtml(textContent, template.title);
+        filledDocxBase64 = `data:application/vnd.openxmlformats-officedocument.wordprocessingml.document;base64,${filledDocxBuffer.toString("base64")}`;
+      } catch (e) {
+        logger.warn(`[GenerateDocument] PDF-to-DOCX fallback warning: ${e}`);
+      }
+
       if (isPreview) {
         return res.status(200).json({
           success: true,
           message: "تم توليد معاينة المستند بنجاح",
           pdfBase64: `data:application/pdf;base64,${pdfBuffer.toString("base64")}`,
+          docxBase64: filledDocxBase64,
           data: {
             templateId: template.id,
             title: template.title,
             pdfBase64: `data:application/pdf;base64,${pdfBuffer.toString("base64")}`,
+            docxBase64: filledDocxBase64,
           },
         });
       }
 
     } else if (template.handlebars_content || template.template_type === "html" || hasCustomHtml) {
-      logger.info(`[GenerateDocument] Rendering via Handlebars + Puppeteer for template: "${template.title}"`);
+      logger.info(`[GenerateDocument] Rendering via Handlebars + Word Generator for template: "${template.title}"`);
 
-      // Provide base64 data URI so Puppeteer embeds the logo directly without external network requests
+      // Provide base64 data URI so logos embed directly without external network requests
       if (logoBuffer) {
         const mime = req.file?.mimetype || "image/png";
         const logoDataUri = `data:${mime};base64,${logoBuffer.toString("base64")}`;
@@ -1612,21 +1635,29 @@ export async function GenerateDocument(req: AuthRequest, res: Response) {
         finalHtml = compiledFunction(formValues);
       }
 
+      // Generate native Word (.docx) document from HTML
+      filledDocxBuffer = createDocxFromTextOrHtml(finalHtml, template.title);
+      filledDocxBase64 = `data:application/vnd.openxmlformats-officedocument.wordprocessingml.document;base64,${filledDocxBuffer.toString("base64")}`;
+
       if (isPreview) {
         return res.status(200).json({
           success: true,
           message: "تم توليد معاينة المستند بنجاح",
           html: finalHtml,
+          docxBase64: filledDocxBase64,
           data: {
             templateId: template.id,
             title: template.title,
             html: finalHtml,
+            docxBase64: filledDocxBase64,
           },
         });
       }
 
-      logger.info(`[GenerateDocument] Converting HTML to PDF via Puppeteer for template: "${template.title}"`);
-      pdfBuffer = await generatePdfFromHtml(finalHtml, template.title);
+      if (exportPdf) {
+        logger.info(`[GenerateDocument] Converting HTML to PDF via Puppeteer for template: "${template.title}"`);
+        pdfBuffer = await generatePdfFromHtml(finalHtml, template.title);
+      }
 
     } else {
       return res.status(400).json({
@@ -1635,38 +1666,15 @@ export async function GenerateDocument(req: AuthRequest, res: Response) {
       });
     }
 
-    // 3. Upload generated PDF to Supabase Storage 'documents' bucket under lawyerId folder
-    const { error: uploadError } = await supabase.storage
-      .from("documents")
-      .upload(storagePath, pdfBuffer, {
-        contentType: "application/pdf",
-        upsert: true,
-      });
-
-    if (uploadError) {
-      logger.error(`[GenerateDocument] Supabase Storage upload error: ${uploadError.message}`);
-      return res.status(500).json({
-        success: false,
-        message: `فشل رفع المستند إلى وحدة التخزين (documents): ${uploadError.message}`,
-      });
-    }
-
-    // 4. Get Public URL and 7-day Signed URL
-    const { data: publicUrlData } = supabase.storage
-      .from("documents")
-      .getPublicUrl(storagePath);
-
-    const { data: signedData } = await supabase.storage
-      .from("documents")
-      .createSignedUrl(storagePath, 60 * 60 * 24 * 7); // 7 days
-
-    const pdfUrl = signedData?.signedUrl || publicUrlData?.publicUrl;
-
-    // 5. If this was a Word (DOCX) template, upload the filled .docx file as well (Clio-style)
+    // 1. Upload the generated Word (DOCX) document as the PRIMARY artifact
     let docxUrl: string | undefined = undefined;
     let docxStoragePath: string | undefined = undefined;
+
     if (filledDocxBuffer) {
-      docxStoragePath = storagePath.replace(/\.pdf$/i, ".docx");
+      const docxFileName = `${timestamp}_${template.id.slice(0, 8)}.docx`;
+      docxStoragePath = `${lawyerId}/${docxFileName}`;
+
+      logger.info(`[GenerateDocument] Uploading primary Word DOCX to documents: ${docxStoragePath}`);
       const { error: docxUploadError } = await supabase.storage
         .from("documents")
         .upload(docxStoragePath, filledDocxBuffer, {
@@ -1678,32 +1686,71 @@ export async function GenerateDocument(req: AuthRequest, res: Response) {
         const { data: docxSignedData } = await supabase.storage
           .from("documents")
           .createSignedUrl(docxStoragePath, 60 * 60 * 24 * 7);
-        docxUrl = docxSignedData?.signedUrl;
+        const { data: docxPublicData } = supabase.storage
+          .from("documents")
+          .getPublicUrl(docxStoragePath);
+
+        docxUrl = docxSignedData?.signedUrl || docxPublicData?.publicUrl;
+      } else {
+        logger.error(`[GenerateDocument] DOCX upload error: ${docxUploadError.message}`);
       }
     }
 
-    logger.info(`[GenerateDocument] Document generated and uploaded to documents: ${storagePath}`);
+    // 2. If PDF was also requested, upload PDF to documents bucket
+    let pdfUrl: string | undefined = undefined;
+    if (exportPdf && (pdfBuffer! || filledDocxBuffer)) {
+      if (!pdfBuffer!) {
+        pdfBuffer = await convertDocxToPdf(filledDocxBuffer!, { docTitle: template.title });
+      }
+
+      const { error: uploadError } = await supabase.storage
+        .from("documents")
+        .upload(storagePath, pdfBuffer!, {
+          contentType: "application/pdf",
+          upsert: true,
+        });
+
+      if (!uploadError) {
+        const { data: publicUrlData } = supabase.storage
+          .from("documents")
+          .getPublicUrl(storagePath);
+
+        const { data: signedData } = await supabase.storage
+          .from("documents")
+          .createSignedUrl(storagePath, 60 * 60 * 24 * 7);
+
+        pdfUrl = signedData?.signedUrl || publicUrlData?.publicUrl;
+      } else {
+        logger.error(`[GenerateDocument] PDF upload error: ${uploadError.message}`);
+      }
+    }
+
+    logger.info(
+      `[GenerateDocument] Word document created successfully (docxUrl: ${Boolean(docxUrl)}, pdfUrl: ${Boolean(pdfUrl)})`
+    );
 
     return res.status(200).json({
       success: true,
-      message: "تم توليد وحفظ المستند بنجاح",
-      pdfUrl,
+      message: exportPdf
+        ? "تم توليد وحفظ المستند بنجاح (Word و PDF)"
+        : "تم توليد وحفظ مستند Word (.docx) بنجاح",
       docxUrl,
-      publicUrl: publicUrlData?.publicUrl,
-      signedUrl: signedData?.signedUrl,
-      storagePath,
       docxStoragePath,
+      docxBase64: filledDocxBase64,
+      pdfUrl,
+      storagePath: exportPdf ? storagePath : docxStoragePath,
+      pdfBase64: exportPdf && pdfBuffer! ? `data:application/pdf;base64,${pdfBuffer!.toString("base64")}` : undefined,
       savedLogoId,
       html: finalHtml,
       data: {
         templateId: template.id,
         title: template.title,
-        storagePath,
-        docxStoragePath,
-        pdfUrl,
         docxUrl,
-        publicUrl: publicUrlData?.publicUrl,
-        signedUrl: signedData?.signedUrl,
+        docxStoragePath,
+        docxBase64: filledDocxBase64,
+        pdfUrl,
+        storagePath: exportPdf ? storagePath : docxStoragePath,
+        pdfBase64: exportPdf && pdfBuffer! ? `data:application/pdf;base64,${pdfBuffer!.toString("base64")}` : undefined,
         savedLogoId,
         html: finalHtml,
       },
@@ -1715,6 +1762,128 @@ export async function GenerateDocument(req: AuthRequest, res: Response) {
       success: false,
       message: `حدث خطأ أثناء توليد المستند: ${message}`,
       error: message,
+    });
+  }
+}
+
+/**
+ * Route: POST /api/documents/:templateId/convert-to-pdf
+ * Converts a generated Word (.docx) document into a vector PDF on demand.
+ */
+export async function ConvertDocumentToPdf(req: AuthRequest, res: Response) {
+  try {
+    const templateId = req.params.templateId || req.params.id || req.body.templateId;
+    const { docxStoragePath, formValues, customHtml, title } = req.body || {};
+    const lawyerId = req.token?.lawyer_id || "general";
+    const timestamp = Date.now();
+
+    let docxBuffer: Buffer | null = null;
+    let docTitle = title || "مستند قانوني";
+
+    // 1. If docxStoragePath is provided, download directly from storage
+    if (docxStoragePath && typeof docxStoragePath === "string") {
+      logger.info(`[ConvertDocumentToPdf] Downloading Word doc from: ${docxStoragePath}`);
+      const { data: fileBlob, error: downloadError } = await supabase.storage
+        .from("documents")
+        .download(docxStoragePath);
+
+      if (!downloadError && fileBlob) {
+        docxBuffer = Buffer.from(await fileBlob.arrayBuffer());
+      }
+    }
+
+    // 2. If uploaded file in request (multipart)
+    if (!docxBuffer && req.file && req.file.buffer) {
+      docxBuffer = req.file.buffer;
+    }
+
+    // 3. If templateId is provided, fill and generate docx buffer
+    if (!docxBuffer && templateId) {
+      const { data: template } = await supabase
+        .from("templates")
+        .select("*")
+        .eq("id", templateId)
+        .single();
+
+      if (template) {
+        docTitle = template.title || docTitle;
+        if (template.pdf_storage_path && template.pdf_storage_path.endsWith(".docx")) {
+          const { data: fileBlob } = await supabase.storage
+            .from("templates")
+            .download(template.pdf_storage_path);
+          if (fileBlob) {
+            const masterBuffer = Buffer.from(await fileBlob.arrayBuffer());
+            docxBuffer = fillDocxTemplate(masterBuffer, formValues || {});
+          }
+        } else if (template.handlebars_content) {
+          const compiledFunction = Handlebars.compile(template.handlebars_content);
+          const html = compiledFunction(formValues || {});
+          docxBuffer = createDocxFromTextOrHtml(html, docTitle);
+        }
+      }
+    }
+
+    // 4. Fallback to customHtml
+    if (!docxBuffer && customHtml) {
+      docxBuffer = createDocxFromTextOrHtml(customHtml, docTitle);
+    }
+
+    if (!docxBuffer) {
+      return res.status(400).json({
+        success: false,
+        message: "لم يتم العثور على ملف Word للتحويل. يرجى توفير docxStoragePath أو templateId",
+      });
+    }
+
+    // 5. Convert to vector PDF
+    logger.info(`[ConvertDocumentToPdf] Converting Word doc to PDF for: ${docTitle}`);
+    const pdfBuffer = await convertDocxToPdf(docxBuffer, { docTitle });
+
+    // 6. Upload PDF to documents bucket
+    const pdfFileName = `${timestamp}_${(templateId || "doc").slice(0, 8)}.pdf`;
+    const storagePath = `${lawyerId}/${pdfFileName}`;
+
+    const { error: uploadError } = await supabase.storage
+      .from("documents")
+      .upload(storagePath, pdfBuffer, {
+        contentType: "application/pdf",
+        upsert: true,
+      });
+
+    if (uploadError) {
+      throw new Error(`فشل رفع ملف PDF إلى وحدة التخزين: ${uploadError.message}`);
+    }
+
+    const { data: signedData } = await supabase.storage
+      .from("documents")
+      .createSignedUrl(storagePath, 60 * 60 * 24 * 7);
+
+    const { data: publicUrlData } = supabase.storage
+      .from("documents")
+      .getPublicUrl(storagePath);
+
+    const pdfUrl = signedData?.signedUrl || publicUrlData?.publicUrl;
+
+    return res.status(200).json({
+      success: true,
+      message: "تم تحويل مستند Word إلى PDF بنجاح",
+      pdfUrl,
+      signedUrl: signedData?.signedUrl,
+      publicUrl: publicUrlData?.publicUrl,
+      storagePath,
+      pdfBase64: `data:application/pdf;base64,${pdfBuffer.toString("base64")}`,
+      data: {
+        pdfUrl,
+        storagePath,
+        pdfBase64: `data:application/pdf;base64,${pdfBuffer.toString("base64")}`,
+      },
+    });
+  } catch (err: any) {
+    const msg = err?.message || String(err);
+    logger.error(`[ConvertDocumentToPdf] Error: ${msg}`);
+    return res.status(500).json({
+      success: false,
+      message: `فشل تحويل المستند إلى PDF: ${msg}`,
     });
   }
 }

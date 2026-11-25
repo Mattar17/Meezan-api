@@ -5,6 +5,7 @@ import {
   GetTemplateById,
   DeleteTemplate,
   GenerateDocument,
+  ConvertDocumentToPdf,
   CreateAppTemplate,
   GetAdminAppTemplates,
   UpdateAppTemplate,
@@ -55,6 +56,8 @@ router.post("/templates/:templateId/generate", verifyToken, optionalLogoUpload, 
 router.post("/templates/generate/:templateId", verifyToken, optionalLogoUpload, GenerateDocument);
 router.post("/documents/:templateId", verifyToken, optionalLogoUpload, GenerateDocument);
 router.post("/documents/generate/:templateId", verifyToken, optionalLogoUpload, GenerateDocument);
+router.post("/documents/:templateId/convert-to-pdf", verifyToken, optionalLogoUpload, ConvertDocumentToPdf);
+router.post("/documents/convert-to-pdf", verifyToken, optionalLogoUpload, ConvertDocumentToPdf);
 
 /**
  * Lawyer templates routes

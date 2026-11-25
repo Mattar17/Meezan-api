@@ -4,6 +4,7 @@ import fs from "fs";
 import os from "os";
 import path from "path";
 import logger from "../utils/logger.js";
+import { TRADITIONAL_ARABIC_BASE64 } from "../assets/fonts/arabicFontBase64.js";
 
 let browserInstance: Browser | any = null;
 
@@ -145,45 +146,27 @@ let cachedFontFace: string | null = null;
 
 /**
  * Returns a cached CSS @font-face string with base64 embedded Traditional Arabic font.
+ * Bundled directly into the code to guarantee 100% font availability in serverless environments (e.g. Vercel).
  */
 export function getArabicFontFace(): string {
   if (cachedFontFace !== null) return cachedFontFace;
 
-  try {
-    const candidates = [
-      path.resolve(process.cwd(), "src/assets/fonts/trado.ttf"),
-      path.resolve(process.cwd(), "dist/assets/fonts/trado.ttf"),
-      path.join(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Z]:)/, "$1")), "../assets/fonts/trado.ttf"),
-    ];
-
-    for (const fontPath of candidates) {
-      if (fs.existsSync(fontPath)) {
-        const tradoBase64 = fs.readFileSync(fontPath).toString("base64");
-        cachedFontFace = `
-          @font-face {
-            font-family: 'Traditional Arabic';
-            src: url('data:font/truetype;charset=utf-8;base64,${tradoBase64}') format('truetype');
-            font-weight: normal;
-            font-style: normal;
-            font-display: swap;
-          }
-          @font-face {
-            font-family: 'Traditional Arabic';
-            src: url('data:font/truetype;charset=utf-8;base64,${tradoBase64}') format('truetype');
-            font-weight: bold;
-            font-style: normal;
-            font-display: swap;
-          }
-        `;
-        logger.info(`[pdfService] Loaded Traditional Arabic font successfully from ${fontPath}`);
-        return cachedFontFace;
-      }
+  cachedFontFace = `
+    @font-face {
+      font-family: 'Traditional Arabic';
+      src: url('data:font/truetype;charset=utf-8;base64,${TRADITIONAL_ARABIC_BASE64}') format('truetype');
+      font-weight: normal;
+      font-style: normal;
+      font-display: block;
     }
-  } catch (err) {
-    logger.warn(`[pdfService] Could not load local font file: ${err}`);
-  }
-
-  cachedFontFace = "";
+    @font-face {
+      font-family: 'Traditional Arabic';
+      src: url('data:font/truetype;charset=utf-8;base64,${TRADITIONAL_ARABIC_BASE64}') format('truetype');
+      font-weight: bold;
+      font-style: normal;
+      font-display: block;
+    }
+  `;
   return cachedFontFace;
 }
 
@@ -200,12 +183,15 @@ export function wrapHtmlForPrint(bodyHtml: string, title: string = "مستند �
 `;
 
   if (bodyHtml.includes("<html") && bodyHtml.includes("</html>")) {
-    // If the HTML already contains <head>, inject font links and font-face style inside <head>
+    // If the HTML already contains <head>, inject font links and font-face style inside <head> if not already injected
     if (bodyHtml.includes("<head>")) {
-      return bodyHtml.replace(
-        "<head>",
-        `<head>${fontLinks}<style>${fontFace}</style>`
-      );
+      if (!bodyHtml.includes("Traditional Arabic")) {
+        return bodyHtml.replace(
+          "<head>",
+          `<head>${fontLinks}<style>${fontFace}</style>`
+        );
+      }
+      return bodyHtml;
     }
     return bodyHtml;
   }
@@ -299,13 +285,19 @@ export async function generatePdfFromHtml(html: string, title?: string): Promise
     const fullHtml = wrapHtmlForPrint(html, title);
 
     await page.setContent(fullHtml, {
-      waitUntil: ["load", "networkidle0"],
+      waitUntil: ["load", "domcontentloaded"],
       timeout: 30000,
     });
 
-    // Ensure all @font-face and external web fonts are fully downloaded and rendered
+    // Ensure all @font-face fonts are fully loaded, parsed, and ready for text shaping
     try {
-      await page.evaluateHandle(() => document.fonts.ready);
+      await page.evaluate(async () => {
+        if (document.fonts && document.fonts.ready) {
+          await document.fonts.ready;
+        }
+      });
+      // Brief pause to allow Chromium layout engine to shape and render Arabic ligatures
+      await new Promise((resolve) => setTimeout(resolve, 300));
     } catch (fontErr) {
       logger.warn(`[generatePdfFromHtml] document.fonts.ready warning: ${fontErr}`);
     }
