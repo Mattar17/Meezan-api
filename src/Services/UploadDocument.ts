@@ -5,18 +5,17 @@ const storage = multer.memoryStorage();
 
 const documentFileFilter = (req: any, file: Express.Multer.File, cb: multer.FileFilterCallback) => {
   const allowedMimes = [
-    "application/pdf",
     "application/msword",
     "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
   ];
 
-  const allowedExtensions = [".pdf", ".doc", ".docx"];
+  const allowedExtensions = [".doc", ".docx"];
   const fileExt = path.extname(file.originalname).toLowerCase();
 
   if (allowedMimes.includes(file.mimetype) || allowedExtensions.includes(fileExt)) {
     cb(null, true);
   } else {
-    cb(new Error("فقط ملفات PDF و Word (DOC, DOCX) مسموح بها"));
+    cb(new Error("فقط ملفات Word (DOC, DOCX) مسموح بها"));
   }
 };
 

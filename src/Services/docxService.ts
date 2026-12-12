@@ -1,16 +1,7 @@
 import PizZip from "pizzip";
 import Docxtemplater from "docxtemplater";
 import mammoth from "mammoth";
-import { exec } from "child_process";
-import { promisify } from "util";
-import fs from "fs";
-import path from "path";
-import os from "os";
-import { PDFDocument } from "pdf-lib";
 import logger from "../utils/logger.js";
-import { generatePdfFromHtml, getArabicFontFace } from "./pdfService.js";
-
-const execAsync = promisify(exec);
 
 export interface DocxPlaceholder {
   key: string;
@@ -137,13 +128,13 @@ function normalizeDocxXml(xml: string, explicitKeys?: string[]): string {
       }
     }
 
-    // 2. Explicit keys passed from formValues
+    // 2. Explicit compound keys (must contain '_' to avoid replacing normal Arabic prose words like "التاريخ")
     // CRITICAL: Sort keys by length DESCENDING so longer composite keys (e.g. اسم_المحكمة_التابعة_للقضية)
     // are matched BEFORE shorter prefixes (e.g. اسم_المحكمة).
     if (explicitKeys && explicitKeys.length > 0) {
       const sortedKeys = [...explicitKeys]
         .map((k) => cleanKey(k))
-        .filter((k) => k && k.length >= 2)
+        .filter((k) => k && k.includes("_") && k.length >= 3)
         .sort((a, b) => b.length - a.length);
 
       for (const k of sortedKeys) {
@@ -167,8 +158,8 @@ function normalizeDocxXml(xml: string, explicitKeys?: string[]): string {
       }
     }
 
-    // 3. Unbracketed Arabic snake_case words (e.g. اسم_الموكل, تاريخ_الجلسة_التالية)
-    const snakeRegex = /(?<![\u0600-\u06FFa-zA-Z0-9_{])([\u0600-\u06FF]+(?:_[\u0600-\u06FF0-9]+)+)(?![\u0600-\u06FFa-zA-Z0-9_}])/g;
+    // 3. Unbracketed Arabic snake_case words (e.g. اسم_الموكل, تاريخ_الجلسة_التالية, or عنوان _الموكل)
+    const snakeRegex = /(?<![\u0600-\u06FFa-zA-Z0-9_{])([\u0600-\u06FF]+(?:[ \t]?_[ \t]?[\u0600-\u06FF0-9]+)+)(?![\u0600-\u06FFa-zA-Z0-9_}])/g;
     let sm: RegExpExecArray | null;
     while ((sm = snakeRegex.exec(fullText)) !== null) {
       const k = cleanKey(sm[1]);
@@ -268,8 +259,8 @@ export function extractPlaceholdersFromDocx(buffer: Buffer): DocxPlaceholder[] {
         }
       }
 
-      // 2. Unbracketed snake_case Arabic keys: اسم_الموكل, رقم_الدعوى
-      const snakeRegex = /(?<![\u0600-\u06FFa-zA-Z0-9_{])([\u0600-\u06FF]+(?:_[\u0600-\u06FF0-9]+)+)(?![\u0600-\u06FFa-zA-Z0-9_}])/g;
+      // 2. Unbracketed snake_case Arabic keys: اسم_الموكل, رقم_الدعوى (also tolerates single space around '_')
+      const snakeRegex = /(?<![\u0600-\u06FFa-zA-Z0-9_{])([\u0600-\u06FF]+(?:[ \t]?_[ \t]?[\u0600-\u06FF0-9]+)+)(?![\u0600-\u06FFa-zA-Z0-9_}])/g;
       while ((m = snakeRegex.exec(pText)) !== null) {
         const ck = cleanKey(m[1]);
         if (ck && ck.length <= 50) detectedKeys.add(ck);
@@ -391,7 +382,6 @@ export async function convertDocxToHtml(docxBuffer: Buffer, docTitle?: string): 
   );
 
   const bodyHtml = result.value || "";
-  const fontFace = getArabicFontFace();
 
   return `<!DOCTYPE html>
 <html dir="rtl" lang="ar">
@@ -402,7 +392,6 @@ export async function convertDocxToHtml(docxBuffer: Buffer, docTitle?: string): 
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Amiri:ital,wght@0,400;0,700;1,400;1,700&family=Cairo:wght@400;600;700;800&family=Noto+Naskh+Arabic:wght@400;600;700&display=swap" rel="stylesheet">
   <style>
-    ${fontFace}
     @page {
       size: A4;
       margin: 8mm 10mm 8mm 10mm;
@@ -485,116 +474,6 @@ export async function convertDocxToHtml(docxBuffer: Buffer, docTitle?: string): 
   ${bodyHtml}
 </body>
 </html>`;
-}
-
-/**
- * Checks if LibreOffice CLI (soffice) is available on the operating system.
- */
-async function getLibreOfficeExecutable(): Promise<string | null> {
-  const isWindows = process.platform === "win32";
-  const candidates = isWindows
-    ? [
-        "soffice",
-        "C:\\Program Files\\LibreOffice\\program\\soffice.exe",
-        "C:\\Program Files (x86)\\LibreOffice\\program\\soffice.exe",
-      ]
-    : ["soffice", "libreoffice"];
-
-  for (const cmd of candidates) {
-    try {
-      const checkCmd = isWindows ? `"${cmd}" --version` : `${cmd} --version`;
-      await execAsync(checkCmd);
-      return cmd;
-    } catch {
-      // not found
-    }
-  }
-  return null;
-}
-
-/**
- * Converts a DOCX buffer to a vector PDF buffer.
- *
- * Strategy:
- * 1. If LibreOffice (soffice) is installed on the host (e.g. Linux Docker production):
- *    invokes `soffice --headless --convert-to pdf` for 100% native Word pagination.
- * 2. Fallback: Converts to semantic HTML via mammoth + renders via Puppeteer (generatePdfFromHtml)
- *    with automatic empty page detection and pruning using pdf-lib!
- */
-export async function convertDocxToPdf(
-  docxBuffer: Buffer,
-  options?: { docTitle?: string }
-): Promise<Buffer> {
-  const libreOfficePath = await getLibreOfficeExecutable();
-
-  if (libreOfficePath) {
-    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "docx2pdf-"));
-    const inDocx = path.join(tempDir, "document.docx");
-    const outPdf = path.join(tempDir, "document.pdf");
-
-    try {
-      fs.writeFileSync(inDocx, docxBuffer);
-      const isWindows = process.platform === "win32";
-      const cmd = isWindows
-        ? `"${libreOfficePath}" --headless --convert-to pdf --outdir "${tempDir}" "${inDocx}"`
-        : `${libreOfficePath} --headless --convert-to pdf --outdir "${tempDir}" "${inDocx}"`;
-
-      logger.info(`[convertDocxToPdf] Converting via LibreOffice: ${cmd}`);
-      await execAsync(cmd);
-
-      if (fs.existsSync(outPdf)) {
-        const pdfBytes = fs.readFileSync(outPdf);
-        return pdfBytes;
-      }
-    } catch (err) {
-      logger.warn(`[convertDocxToPdf] LibreOffice execution failed, falling back to Puppeteer: ${err}`);
-    } finally {
-      try {
-        fs.rmSync(tempDir, { recursive: true, force: true });
-      } catch {
-        // ignore cleanup error
-      }
-    }
-  }
-
-  // Fast, pure Node.js fallback: Mammoth + Puppeteer
-  logger.info(`[convertDocxToPdf] Converting via Mammoth + Puppeteer renderer...`);
-  const html = await convertDocxToHtml(docxBuffer, options?.docTitle);
-  let pdfBytes = await generatePdfFromHtml(html, options?.docTitle || "مستند قانوني");
-
-  // Safeguard: Automatically prune any empty leading page if generated
-  try {
-    const pdfDoc = await PDFDocument.load(pdfBytes, { ignoreEncryption: true });
-    if (pdfDoc.getPageCount() > 1) {
-      const pdfParseModule = await import("pdf-parse");
-      const parseFn = async (b: Buffer) => {
-        if ((pdfParseModule as any).PDFParse) {
-          const p = new (pdfParseModule as any).PDFParse({ data: b });
-          const r = await p.getText();
-          if (typeof p.destroy === "function") await p.destroy();
-          return r.text;
-        }
-        const r = await ((pdfParseModule as any).default || pdfParseModule)(b);
-        return r.text;
-      };
-
-      const singleDoc = await PDFDocument.create();
-      const [p1] = await singleDoc.copyPages(pdfDoc, [0]);
-      singleDoc.addPage(p1);
-      const p1Buf = Buffer.from(await singleDoc.save());
-      const p1Text = await parseFn(p1Buf);
-
-      if (!p1Text || p1Text.trim().length === 0) {
-        logger.info(`[convertDocxToPdf] Detected and pruned empty leading page 1.`);
-        pdfDoc.removePage(0);
-        pdfBytes = Buffer.from(await pdfDoc.save());
-      }
-    }
-  } catch (pruneErr) {
-    logger.warn(`[convertDocxToPdf] Empty page check warning: ${pruneErr}`);
-  }
-
-  return pdfBytes;
 }
 
 /**

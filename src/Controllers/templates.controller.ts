@@ -5,14 +5,11 @@ import Handlebars from "handlebars";
 import supabase from "../Services/supabaseClient.js";
 import logger from "../utils/logger.js";
 import { AuthRequest } from "../types/AuthRequest.js";
-import { generatePdfFromHtml } from "../Services/pdfService.js";
-import { fillPdfDocument, inspectPdfFormFields, autoDetectPlaceholderCoordinates } from "../Services/pdfLibService.js";
-import { convertPdfBufferToHtmlTemplate, sanitizeHandlebarsTemplate } from "../Services/templateHtmlService.js";
+import { sanitizeHandlebarsTemplate } from "../Services/templateHtmlService.js";
 import {
   isDocxBuffer,
   extractPlaceholdersFromDocx,
   fillDocxTemplate,
-  convertDocxToPdf,
   convertDocxToHtml,
   normalizeArabicKey,
   createDocxFromTextOrHtml,
@@ -27,34 +24,6 @@ Handlebars.registerHelper("اسم", function () {
 });
 
 const openrouter = new OpenRouter({ apiKey: process.env.OPENROUTER_API_KEY });
-
-/**
- * Extracts plain text from a PDF Buffer using pdf-parse
- */
-async function extractTextFromPdf(buffer: Buffer): Promise<string> {
-  try {
-    const pdfModule = await import("pdf-parse");
-    if (pdfModule.PDFParse) {
-      const parser = new pdfModule.PDFParse({ data: buffer });
-      const result = await parser.getText();
-      if (typeof parser.destroy === "function") {
-        await parser.destroy();
-      }
-      return result.text || "";
-    } else if (typeof (pdfModule as any).default === "function") {
-      const result = await (pdfModule as any).default(buffer);
-      return result.text || "";
-    } else if (typeof pdfModule === "function") {
-      const result = await (pdfModule as any)(buffer);
-      return result.text || "";
-    }
-    throw new Error("لم يتم العثور على محرك متوافق لاستخراج النصوص من ملف PDF");
-  } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    logger.error(`[extractTextFromPdf] Error: ${message}`);
-    throw new Error(`فشل قراءة ملف الـ PDF: ${message}`);
-  }
-}
 
 /**
  * Extracts {{variable}} keys directly from Handlebars HTML
@@ -198,102 +167,54 @@ function extractTemplateOutput(rawText: string): {
 
 /**
  * Creates a new template:
- * - If a PDF file is uploaded, saves the master PDF into Supabase Storage 'templates' bucket
- *   under `{lawyer_id}/{timestamp}_{filename}.pdf`, preserving 100% of its visual structure,
- *   vector lines, logos, and fonts for pdf-lib stamping.
- * - Inspects AcroForm fields or accepts coordinate-based placeholders in req.body.placeholders.
+ * - If a Word (.docx) file is uploaded, saves the master DOCX into Supabase Storage 'templates' bucket
+ *   under `{lawyer_id}/{timestamp}_{filename}.docx` and extracts placeholders + HTML preview.
  * - Supports fallback to rawArabicText + AI-generated Handlebars HTML.
  */
 export async function CreateTemplate(req: AuthRequest, res: Response) {
   try {
     let rawArabicText = "";
     let pdfStoragePath: string | null = null;
-    let templateType: "pdf" | "html" | "docx" = "html";
-    let acroFieldNames: string[] = [];
+    let templateType: "html" | "docx" = "html";
 
     const lawyerId = req.token?.lawyer_id || "general";
 
-    // 1. Process uploaded Word (.docx), PDF file, or text body
+    // 1. Process uploaded Word (.docx) file or text body
     if (req.file) {
       const isDocx =
         isDocxBuffer(req.file.buffer) ||
         req.file.mimetype === "application/vnd.openxmlformats-officedocument.wordprocessingml.document" ||
         req.file.originalname.toLowerCase().endsWith(".docx");
-      const isPdf =
-        req.file.mimetype === "application/pdf" ||
-        req.file.originalname.toLowerCase().endsWith(".pdf");
 
-      if (!isDocx && !isPdf) {
+      if (!isDocx) {
         return res.status(400).json({
           success: false,
-          message: "يجب أن يكون الملف المرفوع بصيغة Word (.docx) أو PDF",
+          message: "يجب أن يكون الملف المرفوع بصيغة Word (.docx)",
         });
       }
 
       const timestamp = Date.now();
+      templateType = "docx";
+      const sanitizedName = (req.file.originalname || "template.docx").replace(/[^a-zA-Z0-9._-]/g, "_");
+      pdfStoragePath = `${lawyerId}/${timestamp}_${sanitizedName}`;
 
-      if (isDocx) {
-        templateType = "docx";
-        const sanitizedName = (req.file.originalname || "template.docx").replace(/[^a-zA-Z0-9._-]/g, "_");
-        pdfStoragePath = `${lawyerId}/${timestamp}_${sanitizedName}`;
+      logger.info(
+        `[CreateTemplate] Uploading master Word DOCX template to 'templates' bucket: ${pdfStoragePath} (${req.file.size} bytes)`
+      );
 
-        logger.info(
-          `[CreateTemplate] Uploading master Word DOCX template to 'templates' bucket: ${pdfStoragePath} (${req.file.size} bytes)`
-        );
+      const { error: uploadDocxError } = await supabase.storage
+        .from("templates")
+        .upload(pdfStoragePath, req.file.buffer, {
+          contentType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+          upsert: true,
+        });
 
-        const { error: uploadDocxError } = await supabase.storage
-          .from("templates")
-          .upload(pdfStoragePath, req.file.buffer, {
-            contentType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-            upsert: true,
-          });
-
-        if (uploadDocxError) {
-          logger.error(`[CreateTemplate] Failed to upload DOCX template: ${uploadDocxError.message}`);
-          return res.status(500).json({
-            success: false,
-            message: `فشل رفع ملف القالب (Word) إلى وحدة التخزين (templates): ${uploadDocxError.message}`,
-          });
-        }
-      } else {
-        templateType = "pdf";
-        const sanitizedName = (req.file.originalname || "template.pdf").replace(/[^a-zA-Z0-9._-]/g, "_");
-        pdfStoragePath = `${lawyerId}/${timestamp}_${sanitizedName}`;
-
-        logger.info(
-          `[CreateTemplate] Uploading master PDF template to 'templates' bucket: ${pdfStoragePath} (${req.file.size} bytes)`
-        );
-
-        const { error: uploadMasterError } = await supabase.storage
-          .from("templates")
-          .upload(pdfStoragePath, req.file.buffer, {
-            contentType: "application/pdf",
-            upsert: true,
-          });
-
-        if (uploadMasterError) {
-          logger.error(`[CreateTemplate] Failed to upload PDF template to 'templates' bucket: ${uploadMasterError.message}`);
-          return res.status(500).json({
-            success: false,
-            message: `فشل رفع ملف القالب إلى وحدة التخزين (templates): ${uploadMasterError.message}`,
-          });
-        }
-
-        // Check if the PDF has fillable AcroForm fields
-        const formInfo = await inspectPdfFormFields(req.file.buffer);
-        if (formInfo.hasForm) {
-          acroFieldNames = formInfo.fieldNames;
-          logger.info(
-            `[CreateTemplate] Detected ${acroFieldNames.length} AcroForm fields in PDF: ${acroFieldNames.join(", ")}`
-          );
-        }
-
-        // Attempt text extraction for searchability and AI placeholder assistance
-        try {
-          rawArabicText = await extractTextFromPdf(req.file.buffer);
-        } catch (extractErr) {
-          logger.warn(`[CreateTemplate] Could not extract text from PDF: ${extractErr}`);
-        }
+      if (uploadDocxError) {
+        logger.error(`[CreateTemplate] Failed to upload DOCX template: ${uploadDocxError.message}`);
+        return res.status(500).json({
+          success: false,
+          message: `فشل رفع ملف القالب (Word) إلى وحدة التخزين (templates): ${uploadDocxError.message}`,
+        });
       }
     } else if (
       req.body.rawArabicText &&
@@ -305,7 +226,7 @@ export async function CreateTemplate(req: AuthRequest, res: Response) {
     } else {
       return res.status(400).json({
         success: false,
-        message: "يرجى رفع ملف PDF في حقل 'file' أو إرسال النص القانوني في 'rawArabicText'",
+        message: "يرجى رفع ملف Word (.docx) في حقل 'file' أو إرسال النص القانوني في 'rawArabicText'",
       });
     }
 
@@ -337,46 +258,19 @@ export async function CreateTemplate(req: AuthRequest, res: Response) {
       }
     }
 
-    // Fallback to AcroForm field names if no explicit placeholders provided
-    if ((!Array.isArray(placeholders) || placeholders.length === 0) && acroFieldNames.length > 0) {
-      placeholders = acroFieldNames;
-    }
-
     let handlebarsContent: string | null = null;
 
-    // 4. Automatically convert uploaded Word or PDF to semantic HTML and extract placeholders
-    if (req.file) {
-      if (templateType === "docx") {
-        try {
-          const docxPlaceholders = extractPlaceholdersFromDocx(req.file.buffer);
-          if (!placeholders || (Array.isArray(placeholders) && placeholders.length === 0)) {
-            placeholders = docxPlaceholders;
-          }
-          handlebarsContent = await convertDocxToHtml(req.file.buffer, title);
-          logger.info(`[CreateTemplate] Extracted ${docxPlaceholders.length} placeholder(s) from Word template.`);
-        } catch (docxErr) {
-          logger.warn(`[CreateTemplate] Word template processing warning: ${docxErr}`);
+    // 4. Automatically convert uploaded Word (.docx) to semantic HTML preview and extract placeholders
+    if (req.file && templateType === "docx") {
+      try {
+        const docxPlaceholders = extractPlaceholdersFromDocx(req.file.buffer);
+        if (!placeholders || (Array.isArray(placeholders) && placeholders.length === 0)) {
+          placeholders = docxPlaceholders;
         }
-      } else {
-        try {
-          const explicitKeys = Array.isArray(placeholders)
-            ? placeholders.map((p: any) => (typeof p === "string" ? p : p.key)).filter(Boolean)
-            : [];
-          const conv = await convertPdfBufferToHtmlTemplate(req.file.buffer, title, explicitKeys);
-          handlebarsContent = conv.handlebarsHtml;
-          rawArabicText = conv.rawText;
-          if (!placeholders || (Array.isArray(placeholders) && placeholders.length === 0)) {
-            placeholders = (conv.placeholders || []).filter((p) => {
-              if (!p || !p.key) return false;
-              const k = p.key.trim();
-              return k.length <= 35 && /^[\u0600-\u06FFa-zA-Z0-9_]+$/.test(k);
-            });
-          }
-          templateType = "html";
-          logger.info(`[CreateTemplate] Auto-converted PDF to Handlebars HTML successfully.`);
-        } catch (convErr) {
-          logger.warn(`[CreateTemplate] PDF to HTML auto-conversion warning: ${convErr}`);
-        }
+        handlebarsContent = await convertDocxToHtml(req.file.buffer, title);
+        logger.info(`[CreateTemplate] Extracted ${docxPlaceholders.length} placeholder(s) from Word template.`);
+      } catch (docxErr) {
+        logger.warn(`[CreateTemplate] Word template processing warning: ${docxErr}`);
       }
     }
 
@@ -470,7 +364,7 @@ Follow these guidelines strictly:
           placeholders: placeholders || [],
           lawyer_id: lawyerId !== "general" ? lawyerId : null,
           pdf_storage_path: pdfStoragePath,
-          template_type: handlebarsContent ? "html" : "pdf",
+          template_type: templateType,
           category_id: categoryId,
         },
       ])
@@ -553,9 +447,9 @@ export async function GetAllTemplates(req: AuthRequest, res: Response) {
 
 /**
  * Admin creates an App Template:
- * - Admin uploads a master PDF with placeholders (e.g. {{اسم_المدعي}}, {{logo}})
+ * - Admin uploads a master Word (.docx) file with placeholders (e.g. {{اسم_المدعي}}, {{logo}})
  * - Admin provides title and optional placeholders list
- * - Saves master PDF to 'templates' bucket under `app_templates/{timestamp}_{filename}.pdf`
+ * - Saves master DOCX to 'templates' bucket under `app_templates/{timestamp}_{filename}.docx`
  * - Stored with `is_app_template = true` and `lawyer_id = null`
  */
 export async function CreateAppTemplate(req: AuthRequest, res: Response) {
@@ -563,7 +457,7 @@ export async function CreateAppTemplate(req: AuthRequest, res: Response) {
     if (!req.file) {
       return res.status(400).json({
         success: false,
-        message: "يجب رفع ملف القالب بصيغة Word (.docx) أو PDF في حقل 'file'",
+        message: "يجب رفع ملف القالب بصيغة Word (.docx) في حقل 'file'",
       });
     }
 
@@ -571,14 +465,11 @@ export async function CreateAppTemplate(req: AuthRequest, res: Response) {
       isDocxBuffer(req.file.buffer) ||
       req.file.mimetype === "application/vnd.openxmlformats-officedocument.wordprocessingml.document" ||
       req.file.originalname.toLowerCase().endsWith(".docx");
-    const isPdf =
-      req.file.mimetype === "application/pdf" ||
-      req.file.originalname.toLowerCase().endsWith(".pdf");
 
-    if (!isDocx && !isPdf) {
+    if (!isDocx) {
       return res.status(400).json({
         success: false,
-        message: "يجب أن يكون الملف المرفوع بصيغة Word (.docx) أو PDF",
+        message: "يجب أن يكون الملف المرفوع بصيغة Word (.docx)",
       });
     }
 
@@ -597,51 +488,25 @@ export async function CreateAppTemplate(req: AuthRequest, res: Response) {
     }
 
     const timestamp = Date.now();
-    let pdfStoragePath: string;
-    let templateType: "docx" | "pdf" | "html" = "pdf";
+    const templateType = "docx";
+    const sanitizedName = (req.file.originalname || "app_template.docx").replace(/[^a-zA-Z0-9._-]/g, "_");
+    const pdfStoragePath = `app_templates/${timestamp}_${sanitizedName}`;
 
-    if (isDocx) {
-      templateType = "docx";
-      const sanitizedName = (req.file.originalname || "app_template.docx").replace(/[^a-zA-Z0-9._-]/g, "_");
-      pdfStoragePath = `app_templates/${timestamp}_${sanitizedName}`;
+    logger.info(`[CreateAppTemplate] Uploading master app Word DOCX template: ${pdfStoragePath}`);
 
-      logger.info(`[CreateAppTemplate] Uploading master app Word DOCX template: ${pdfStoragePath}`);
+    const { error: uploadError } = await supabase.storage
+      .from("templates")
+      .upload(pdfStoragePath, req.file.buffer, {
+        contentType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        upsert: true,
+      });
 
-      const { error: uploadError } = await supabase.storage
-        .from("templates")
-        .upload(pdfStoragePath, req.file.buffer, {
-          contentType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-          upsert: true,
-        });
-
-      if (uploadError) {
-        logger.error(`[CreateAppTemplate] Failed to upload Word template: ${uploadError.message}`);
-        return res.status(500).json({
-          success: false,
-          message: `فشل رفع ملف القالب (Word) إلى وحدة التخزين (templates): ${uploadError.message}`,
-        });
-      }
-    } else {
-      templateType = "pdf";
-      const sanitizedName = (req.file.originalname || "app_template.pdf").replace(/[^a-zA-Z0-9._-]/g, "_");
-      pdfStoragePath = `app_templates/${timestamp}_${sanitizedName}`;
-
-      logger.info(`[CreateAppTemplate] Uploading master app template to 'templates' bucket: ${pdfStoragePath}`);
-
-      const { error: uploadError } = await supabase.storage
-        .from("templates")
-        .upload(pdfStoragePath, req.file.buffer, {
-          contentType: "application/pdf",
-          upsert: true,
-        });
-
-      if (uploadError) {
-        logger.error(`[CreateAppTemplate] Failed to upload PDF template: ${uploadError.message}`);
-        return res.status(500).json({
-          success: false,
-          message: `فشل رفع ملف القالب إلى وحدة التخزين (templates): ${uploadError.message}`,
-        });
-      }
+    if (uploadError) {
+      logger.error(`[CreateAppTemplate] Failed to upload Word template: ${uploadError.message}`);
+      return res.status(500).json({
+        success: false,
+        message: `فشل رفع ملف القالب (Word) إلى وحدة التخزين (templates): ${uploadError.message}`,
+      });
     }
 
     // Parse placeholders from admin body if provided
@@ -692,59 +557,18 @@ export async function CreateAppTemplate(req: AuthRequest, res: Response) {
     let rawArabicText = "";
     let handlebarsContent: string | null = null;
 
-    if (isDocx) {
-      const docxPlaceholders = extractPlaceholdersFromDocx(req.file.buffer);
-      if (adminPlaceholders.length > 0) {
-        placeholders = adminPlaceholders;
-      } else {
-        placeholders = docxPlaceholders;
-      }
-
-      try {
-        handlebarsContent = await convertDocxToHtml(req.file.buffer, title);
-        logger.info(`[CreateAppTemplate] Extracted ${placeholders.length} placeholder(s) from Word template.`);
-      } catch (docxErr) {
-        logger.warn(`[CreateAppTemplate] Word template HTML conversion warning: ${docxErr}`);
-      }
+    const docxPlaceholders = extractPlaceholdersFromDocx(req.file.buffer);
+    if (adminPlaceholders.length > 0) {
+      placeholders = adminPlaceholders;
     } else {
-      // Check AcroForm fields
-      const formInfo = await inspectPdfFormFields(req.file.buffer);
-      if (placeholders.length === 0 && formInfo.hasForm && formInfo.fieldNames.length > 0) {
-        placeholders = formInfo.fieldNames.map((name: string) => ({
-          key: name.trim().replace(/\s+/g, "_"),
-          label: name.trim().replace(/_/g, " "),
-          type: name.includes("تاريخ") ? "date" : "text",
-        }));
-      }
+      placeholders = docxPlaceholders;
+    }
 
-      // Automatically convert uploaded PDF to 100% semantic Handlebars HTML template
-      try {
-        const explicitKeys = adminPlaceholders.map((p) => p.key);
-        const conv = await convertPdfBufferToHtmlTemplate(req.file.buffer, title, explicitKeys);
-        handlebarsContent = conv.handlebarsHtml;
-        rawArabicText = conv.rawText;
-        if (adminPlaceholders.length > 0) {
-          // When admin explicitly specifies placeholders, respect their exact authoritative list
-          placeholders = adminPlaceholders;
-        } else if (placeholders.length === 0) {
-          // Filter auto-extracted placeholders to ensure they are concise legal identifiers, not extracted sentences
-          placeholders = (conv.placeholders || []).filter((p) => {
-            if (!p || !p.key) return false;
-            const k = p.key.trim();
-            return k.length <= 35 && /^[\u0600-\u06FFa-zA-Z0-9_]+$/.test(k);
-          });
-        }
-        logger.info(
-          `[CreateAppTemplate] Auto-converted master PDF to Handlebars HTML with ${placeholders.length} placeholders.`
-        );
-      } catch (convErr) {
-        logger.error(`[CreateAppTemplate] Error converting PDF to HTML template: ${convErr}`);
-        try {
-          rawArabicText = await extractTextFromPdf(req.file.buffer);
-        } catch (extractErr) {
-          logger.warn(`[CreateAppTemplate] Could not extract text from PDF: ${extractErr}`);
-        }
-      }
+    try {
+      handlebarsContent = await convertDocxToHtml(req.file.buffer, title);
+      logger.info(`[CreateAppTemplate] Extracted ${placeholders.length} placeholder(s) from Word template.`);
+    } catch (docxErr) {
+      logger.warn(`[CreateAppTemplate] Word template HTML conversion warning: ${docxErr}`);
     }
 
     // Insert into database with handlebars_content and template_type
@@ -764,7 +588,7 @@ export async function CreateAppTemplate(req: AuthRequest, res: Response) {
           placeholders: placeholders || [],
           lawyer_id: null,
           pdf_storage_path: pdfStoragePath,
-          template_type: handlebarsContent ? "html" : "pdf",
+          template_type: templateType,
           is_app_template: true,
           category_id: categoryId,
         },
@@ -1242,6 +1066,11 @@ export async function DeleteTemplate(req: AuthRequest, res: Response) {
  * - If template is an HTML template: compiles Handlebars HTML and prints via Puppeteer.
  * - Uploads the generated PDF to Supabase Storage 'documents' bucket under `{lawyer_id}/{filename}.pdf`.
  * - Returns downloadable/viewable publicUrl and signedUrl.
+ * Generates a filled Word (.docx) document from a template:
+ * - If template is a Word (.docx) template: fills it natively via docxtemplater.
+ * - If template is an HTML/text template: compiles Handlebars HTML and creates a Word (.docx) file.
+ * - Uploads the generated Word document to Supabase Storage 'documents' bucket under `{lawyer_id}/{filename}.docx`.
+ * - Returns downloadable/viewable docxUrl, docxStoragePath, docxBase64, and html preview.
  *
  * Route: POST /api/documents/:templateId
  */
@@ -1337,18 +1166,9 @@ export async function GenerateDocument(req: AuthRequest, res: Response) {
 
     const lawyerId = req.token?.lawyer_id || "general";
     const timestamp = Date.now();
-    const fileName = `${timestamp}_${template.id.slice(0, 8)}.pdf`;
-    const storagePath = `${lawyerId}/${fileName}`;
 
-    let pdfBuffer: Buffer;
     let finalHtml: string | undefined = undefined;
-
     const isPreview = req.query.preview === "true" || body.preview === true;
-    const exportPdf =
-      req.query.exportPdf === "true" ||
-      body.exportPdf === true ||
-      body.format === "pdf" ||
-      req.query.format === "pdf";
 
     // Process lawyer logo (uploaded from device or picked from saved logos)
     let logoBuffer: Buffer | null = null;
@@ -1446,43 +1266,6 @@ export async function GenerateDocument(req: AuthRequest, res: Response) {
       template.template_type === "docx" ||
       (typeof template.pdf_storage_path === "string" && template.pdf_storage_path.toLowerCase().endsWith(".docx"));
 
-    // Auto-upgrade legacy PDF templates (skipping docx templates)
-    if (!template.handlebars_content && template.pdf_storage_path && !isDocxTemplate) {
-      try {
-        logger.info(
-          `[GenerateDocument] Auto-generating Handlebars HTML for template "${template.title}" (${template.id})`
-        );
-        const { data: fileBlob, error: downloadError } = await supabase.storage
-          .from("templates")
-          .download(template.pdf_storage_path);
-
-        if (fileBlob && !downloadError) {
-          const masterBuffer = Buffer.from(await fileBlob.arrayBuffer());
-          const explicitKeys = Array.isArray(template.placeholders)
-            ? template.placeholders.map((p: any) => (typeof p === "string" ? p : p.key)).filter(Boolean)
-            : [];
-          const conv = await convertPdfBufferToHtmlTemplate(masterBuffer, template.title, explicitKeys);
-          template.handlebars_content = conv.handlebarsHtml;
-          template.template_type = "html";
-
-          // Persist the generated HTML into Supabase so subsequent calls skip conversion
-          await supabase
-            .from("templates")
-            .update({
-              handlebars_content: conv.handlebarsHtml,
-              template_type: "html",
-              raw_arabic_text: conv.rawText || template.raw_arabic_text,
-            })
-            .eq("id", template.id);
-
-          logger.info(`[GenerateDocument] Upgraded template ${template.id} to Handlebars HTML successfully.`);
-        }
-      } catch (autoConvErr) {
-        logger.warn(`[GenerateDocument] Auto-generating HTML template failed: ${autoConvErr}`);
-      }
-    }
-
-    const hasMasterPdf = !!template.pdf_storage_path && !isDocxTemplate;
     const hasCustomHtml = !!(body.customHtml || body.editedHtml || (body.html && !body.form ? body.html : null));
 
     let filledDocxBase64: string | undefined = undefined;
@@ -1528,68 +1311,6 @@ export async function GenerateDocument(req: AuthRequest, res: Response) {
           },
         });
       }
-
-      // If PDF export was explicitly requested, convert filled docx to vector PDF
-      if (exportPdf) {
-        pdfBuffer = await convertDocxToPdf(filledDocxBuffer, { docTitle: template.title });
-      }
-
-    } else if (hasMasterPdf && !hasCustomHtml) {
-      logger.info(
-        `[GenerateDocument] Rendering via pdf-lib on Master PDF: ${template.pdf_storage_path}`
-      );
-
-      const { data: fileBlob, error: downloadError } = await supabase.storage
-        .from("templates")
-        .download(template.pdf_storage_path!);
-
-      if (downloadError || !fileBlob) {
-        logger.error(`[GenerateDocument] Error downloading master PDF template: ${downloadError?.message}`);
-        return res.status(500).json({
-          success: false,
-          message: `تعذر تحميل ملف القالب الأساسي من وحدة التخزين (templates): ${downloadError?.message || "الملف غير موجود"}`,
-        });
-      }
-
-      const masterBuffer = Buffer.from(await fileBlob.arrayBuffer());
-      const coordinates = body.coordinates || (Array.isArray(body.placeholders) ? body.placeholders : undefined);
-      const replacements = body.replacements;
-
-      pdfBuffer = await fillPdfDocument({
-        originalPdfBuffer: masterBuffer,
-        placeholders: template.placeholders,
-        formValues,
-        coordinates,
-        replacements,
-        logoBuffer,
-      });
-
-      // Also generate a Word DOCX representation
-      try {
-        const textContent = Object.entries(formValues)
-          .map(([k, v]) => `${k}: ${v}`)
-          .join("\n\n");
-        filledDocxBuffer = createDocxFromTextOrHtml(textContent, template.title);
-        filledDocxBase64 = `data:application/vnd.openxmlformats-officedocument.wordprocessingml.document;base64,${filledDocxBuffer.toString("base64")}`;
-      } catch (e) {
-        logger.warn(`[GenerateDocument] PDF-to-DOCX fallback warning: ${e}`);
-      }
-
-      if (isPreview) {
-        return res.status(200).json({
-          success: true,
-          message: "تم توليد معاينة المستند بنجاح",
-          pdfBase64: `data:application/pdf;base64,${pdfBuffer.toString("base64")}`,
-          docxBase64: filledDocxBase64,
-          data: {
-            templateId: template.id,
-            title: template.title,
-            pdfBase64: `data:application/pdf;base64,${pdfBuffer.toString("base64")}`,
-            docxBase64: filledDocxBase64,
-          },
-        });
-      }
-
     } else if (template.handlebars_content || template.template_type === "html" || hasCustomHtml) {
       logger.info(`[GenerateDocument] Rendering via Handlebars + Word Generator for template: "${template.title}"`);
 
@@ -1653,21 +1374,17 @@ export async function GenerateDocument(req: AuthRequest, res: Response) {
           },
         });
       }
-
-      if (exportPdf) {
-        logger.info(`[GenerateDocument] Converting HTML to PDF via Puppeteer for template: "${template.title}"`);
-        pdfBuffer = await generatePdfFromHtml(finalHtml, template.title);
-      }
-
     } else {
       return res.status(400).json({
         success: false,
-        message: "محتوى القالب فارغ أو غير صالح — لا يوجد handlebars_content ولا pdf_storage_path",
+        message: "محتوى القالب فارغ أو غير صالح — يرجى استخدام قالب Word (.docx) أو نصي صالح",
       });
     }
 
-    // 1. Upload the generated Word (DOCX) document as the PRIMARY artifact
+    // Upload the generated Word (DOCX) document as the PRIMARY artifact
     let docxUrl: string | undefined = undefined;
+    let docxSignedUrl: string | undefined = undefined;
+    let docxPublicUrl: string | undefined = undefined;
     let docxStoragePath: string | undefined = undefined;
 
     if (filledDocxBuffer) {
@@ -1690,67 +1407,38 @@ export async function GenerateDocument(req: AuthRequest, res: Response) {
           .from("documents")
           .getPublicUrl(docxStoragePath);
 
-        docxUrl = docxSignedData?.signedUrl || docxPublicData?.publicUrl;
+        docxSignedUrl = docxSignedData?.signedUrl;
+        docxPublicUrl = docxPublicData?.publicUrl;
+        docxUrl = docxSignedUrl || docxPublicUrl;
       } else {
         logger.error(`[GenerateDocument] DOCX upload error: ${docxUploadError.message}`);
       }
     }
 
-    // 2. If PDF was also requested, upload PDF to documents bucket
-    let pdfUrl: string | undefined = undefined;
-    if (exportPdf && (pdfBuffer! || filledDocxBuffer)) {
-      if (!pdfBuffer!) {
-        pdfBuffer = await convertDocxToPdf(filledDocxBuffer!, { docTitle: template.title });
-      }
-
-      const { error: uploadError } = await supabase.storage
-        .from("documents")
-        .upload(storagePath, pdfBuffer!, {
-          contentType: "application/pdf",
-          upsert: true,
-        });
-
-      if (!uploadError) {
-        const { data: publicUrlData } = supabase.storage
-          .from("documents")
-          .getPublicUrl(storagePath);
-
-        const { data: signedData } = await supabase.storage
-          .from("documents")
-          .createSignedUrl(storagePath, 60 * 60 * 24 * 7);
-
-        pdfUrl = signedData?.signedUrl || publicUrlData?.publicUrl;
-      } else {
-        logger.error(`[GenerateDocument] PDF upload error: ${uploadError.message}`);
-      }
-    }
-
     logger.info(
-      `[GenerateDocument] Word document created successfully (docxUrl: ${Boolean(docxUrl)}, pdfUrl: ${Boolean(pdfUrl)})`
+      `[GenerateDocument] Word document created successfully (docxUrl: ${Boolean(docxUrl)})`
     );
 
     return res.status(200).json({
       success: true,
-      message: exportPdf
-        ? "تم توليد وحفظ المستند بنجاح (Word و PDF)"
-        : "تم توليد وحفظ مستند Word (.docx) بنجاح",
+      message: "تم توليد وحفظ مستند Word (.docx) بنجاح",
       docxUrl,
+      signedUrl: docxSignedUrl,
+      publicUrl: docxPublicUrl,
       docxStoragePath,
       docxBase64: filledDocxBase64,
-      pdfUrl,
-      storagePath: exportPdf ? storagePath : docxStoragePath,
-      pdfBase64: exportPdf && pdfBuffer! ? `data:application/pdf;base64,${pdfBuffer!.toString("base64")}` : undefined,
+      storagePath: docxStoragePath,
       savedLogoId,
       html: finalHtml,
       data: {
         templateId: template.id,
         title: template.title,
         docxUrl,
+        signedUrl: docxSignedUrl,
+        publicUrl: docxPublicUrl,
         docxStoragePath,
         docxBase64: filledDocxBase64,
-        pdfUrl,
-        storagePath: exportPdf ? storagePath : docxStoragePath,
-        pdfBase64: exportPdf && pdfBuffer! ? `data:application/pdf;base64,${pdfBuffer!.toString("base64")}` : undefined,
+        storagePath: docxStoragePath,
         savedLogoId,
         html: finalHtml,
       },
@@ -1762,128 +1450,6 @@ export async function GenerateDocument(req: AuthRequest, res: Response) {
       success: false,
       message: `حدث خطأ أثناء توليد المستند: ${message}`,
       error: message,
-    });
-  }
-}
-
-/**
- * Route: POST /api/documents/:templateId/convert-to-pdf
- * Converts a generated Word (.docx) document into a vector PDF on demand.
- */
-export async function ConvertDocumentToPdf(req: AuthRequest, res: Response) {
-  try {
-    const templateId = req.params.templateId || req.params.id || req.body.templateId;
-    const { docxStoragePath, formValues, customHtml, title } = req.body || {};
-    const lawyerId = req.token?.lawyer_id || "general";
-    const timestamp = Date.now();
-
-    let docxBuffer: Buffer | null = null;
-    let docTitle = title || "مستند قانوني";
-
-    // 1. If docxStoragePath is provided, download directly from storage
-    if (docxStoragePath && typeof docxStoragePath === "string") {
-      logger.info(`[ConvertDocumentToPdf] Downloading Word doc from: ${docxStoragePath}`);
-      const { data: fileBlob, error: downloadError } = await supabase.storage
-        .from("documents")
-        .download(docxStoragePath);
-
-      if (!downloadError && fileBlob) {
-        docxBuffer = Buffer.from(await fileBlob.arrayBuffer());
-      }
-    }
-
-    // 2. If uploaded file in request (multipart)
-    if (!docxBuffer && req.file && req.file.buffer) {
-      docxBuffer = req.file.buffer;
-    }
-
-    // 3. If templateId is provided, fill and generate docx buffer
-    if (!docxBuffer && templateId) {
-      const { data: template } = await supabase
-        .from("templates")
-        .select("*")
-        .eq("id", templateId)
-        .single();
-
-      if (template) {
-        docTitle = template.title || docTitle;
-        if (template.pdf_storage_path && template.pdf_storage_path.endsWith(".docx")) {
-          const { data: fileBlob } = await supabase.storage
-            .from("templates")
-            .download(template.pdf_storage_path);
-          if (fileBlob) {
-            const masterBuffer = Buffer.from(await fileBlob.arrayBuffer());
-            docxBuffer = fillDocxTemplate(masterBuffer, formValues || {});
-          }
-        } else if (template.handlebars_content) {
-          const compiledFunction = Handlebars.compile(template.handlebars_content);
-          const html = compiledFunction(formValues || {});
-          docxBuffer = createDocxFromTextOrHtml(html, docTitle);
-        }
-      }
-    }
-
-    // 4. Fallback to customHtml
-    if (!docxBuffer && customHtml) {
-      docxBuffer = createDocxFromTextOrHtml(customHtml, docTitle);
-    }
-
-    if (!docxBuffer) {
-      return res.status(400).json({
-        success: false,
-        message: "لم يتم العثور على ملف Word للتحويل. يرجى توفير docxStoragePath أو templateId",
-      });
-    }
-
-    // 5. Convert to vector PDF
-    logger.info(`[ConvertDocumentToPdf] Converting Word doc to PDF for: ${docTitle}`);
-    const pdfBuffer = await convertDocxToPdf(docxBuffer, { docTitle });
-
-    // 6. Upload PDF to documents bucket
-    const pdfFileName = `${timestamp}_${(templateId || "doc").slice(0, 8)}.pdf`;
-    const storagePath = `${lawyerId}/${pdfFileName}`;
-
-    const { error: uploadError } = await supabase.storage
-      .from("documents")
-      .upload(storagePath, pdfBuffer, {
-        contentType: "application/pdf",
-        upsert: true,
-      });
-
-    if (uploadError) {
-      throw new Error(`فشل رفع ملف PDF إلى وحدة التخزين: ${uploadError.message}`);
-    }
-
-    const { data: signedData } = await supabase.storage
-      .from("documents")
-      .createSignedUrl(storagePath, 60 * 60 * 24 * 7);
-
-    const { data: publicUrlData } = supabase.storage
-      .from("documents")
-      .getPublicUrl(storagePath);
-
-    const pdfUrl = signedData?.signedUrl || publicUrlData?.publicUrl;
-
-    return res.status(200).json({
-      success: true,
-      message: "تم تحويل مستند Word إلى PDF بنجاح",
-      pdfUrl,
-      signedUrl: signedData?.signedUrl,
-      publicUrl: publicUrlData?.publicUrl,
-      storagePath,
-      pdfBase64: `data:application/pdf;base64,${pdfBuffer.toString("base64")}`,
-      data: {
-        pdfUrl,
-        storagePath,
-        pdfBase64: `data:application/pdf;base64,${pdfBuffer.toString("base64")}`,
-      },
-    });
-  } catch (err: any) {
-    const msg = err?.message || String(err);
-    logger.error(`[ConvertDocumentToPdf] Error: ${msg}`);
-    return res.status(500).json({
-      success: false,
-      message: `فشل تحويل المستند إلى PDF: ${msg}`,
     });
   }
 }
