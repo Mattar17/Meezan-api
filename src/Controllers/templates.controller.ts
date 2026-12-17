@@ -364,7 +364,7 @@ Follow these guidelines strictly:
           placeholders: placeholders || [],
           lawyer_id: lawyerId !== "general" ? lawyerId : null,
           pdf_storage_path: pdfStoragePath,
-          template_type: templateType,
+          template_type: "html",
           category_id: categoryId,
         },
       ])
@@ -588,7 +588,7 @@ export async function CreateAppTemplate(req: AuthRequest, res: Response) {
           placeholders: placeholders || [],
           lawyer_id: null,
           pdf_storage_path: pdfStoragePath,
-          template_type: templateType,
+          template_type: "html",
           is_app_template: true,
           category_id: categoryId,
         },
