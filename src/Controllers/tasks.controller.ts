@@ -2,6 +2,7 @@ import { type Response } from "express";
 import { type AuthRequest } from "../types/AuthRequest.js";
 import supabase from "../Services/supabaseClient.js";
 import logger from "../utils/logger.js";
+import { sendNotification } from "../Services/notificationService.js";
 import {
   createTaskSchema,
   ownerUpdateTaskSchema,
@@ -78,6 +79,19 @@ export async function createTask(req: AuthRequest, res: Response) {
       return res
         .status(500)
         .json({ success: false, message: "خطأ أثناء إضافة المهمة" });
+    }
+
+    if (createdTask?.assigned_lawyer_id) {
+      await sendNotification({
+        lawyerIds: [createdTask.assigned_lawyer_id],
+        officeId,
+        type: "task_assigned",
+        title: "مهمة جديدة مسندة إليك",
+        body: createdTask.due_date
+          ? `${createdTask.title} (تاريخ الاستحقاق: ${createdTask.due_date})`
+          : createdTask.title,
+        data: { taskId: createdTask.id, officeId },
+      });
     }
 
     return res.status(201).json({
@@ -366,7 +380,7 @@ export async function assignLawyerToTask(req: AuthRequest, res: Response) {
       .update({ assigned_lawyer_id: lawyerToAssign })
       .eq("id", taskId)
       .eq("office_id", officeId)
-      .select("id")
+      .select("id, title, due_date")
       .single();
 
     if (updateError)
@@ -379,6 +393,19 @@ export async function assignLawyerToTask(req: AuthRequest, res: Response) {
         success: false,
         message: "المهمة غير موجودة في هذا المكتب",
       });
+
+    if (lawyerToAssign) {
+      await sendNotification({
+        lawyerIds: [lawyerToAssign],
+        officeId,
+        type: "task_assigned",
+        title: "تم تعيينك على مهمة جديدة",
+        body: updatedTask.due_date
+          ? `${updatedTask.title} (تاريخ الاستحقاق: ${updatedTask.due_date})`
+          : updatedTask.title,
+        data: { taskId: updatedTask.id, officeId },
+      });
+    }
 
     return res.status(200).json({
       success: true,

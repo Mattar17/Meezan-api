@@ -8,6 +8,7 @@ import routes from "./routes/index.js";
 import cors from "cors";
 import "dotenv/config";
 import { handlePaymentWebhook } from "./Controllers/Payment.controller.js";
+import { runDailyRemindersCron } from "./Controllers/notifications.controller.js";
 import cookieParser from "cookie-parser"
 
 app.use(
@@ -34,6 +35,7 @@ app.post("/reset-app-password", async (req: Request, res: Response) => {
 });
 
 app.post("/api/payment/webhook", handlePaymentWebhook);
+app.get("/api/cron/daily-reminders", runDailyRemindersCron);
 
 app.use("/api", routes);
 

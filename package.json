@@ -8,7 +8,7 @@
   "main": "index.js",
   "scripts": {
     "test": "jest",
-    "dev": "tsx watch src/index.ts",
+    "dev": "node init && tsx watch src/index.ts",
     "types": "npx supabase gen types typescript --project-id yhagsaelhnkytgxbaibi --schema public > src/types/database.types.ts"
   },
   "dependencies": {
@@ -20,6 +20,7 @@
     "crypto": "^1.0.1",
     "docxtemplater": "^3.71.1",
     "dotenv": "^17.2.3",
+    "expo-server-sdk": "^8.0.0",
     "express": "^5.2.1",
     "express-rate-limit": "^8.3.2",
     "handlebars": "^4.7.10",

@@ -1,6 +1,7 @@
 import type { Request, Response } from "express";
 import supabase from "../Services/supabaseClient.js";
 import logger from "../utils/logger.js";
+import { sendNotification } from "../Services/notificationService.js";
 import {
   lawyerUpdateSchema,
   ownerUpdateSchema,
@@ -209,7 +210,7 @@ export async function assignLawyerToCase(req: AuthRequest, res: Response) {
       .update({ assigned_lawyer_id: lawyerToAssign })
       .eq("id", caseId as string)
       .eq("office_id", officeId as string)
-      .select("id");
+      .select("id, title, case_number");
 
     if (updateError)
       return res
@@ -220,6 +221,18 @@ export async function assignLawyerToCase(req: AuthRequest, res: Response) {
       return res
         .status(404)
         .json({ success: false, message: "القضية غير موجود" });
+
+    if (lawyerToAssign) {
+      const c = updatedCase[0];
+      await sendNotification({
+        lawyerIds: [lawyerToAssign],
+        officeId: officeId as string,
+        type: "case_update",
+        title: "تم تعيينك على قضية جديدة",
+        body: c.case_number ? `دعوى رقم ${c.case_number} — ${c.title}` : c.title,
+        data: { caseId: c.id, officeId },
+      });
+    }
 
     return res.status(200).json({
       success: true,
@@ -360,6 +373,27 @@ export async function updateCase(req: AuthRequest, res: Response) {
       return res.status(500).json({
         success: false,
         message: `${updateError?.message}   حدث خطأ أثناء تعديل القضية`,
+      });
+    }
+
+    const notifyTargets: string[] = [];
+    if (updatedCase.assigned_lawyer_id && updatedCase.assigned_lawyer_id !== lawyerId) {
+      notifyTargets.push(updatedCase.assigned_lawyer_id);
+    }
+    if (office.owner_id && office.owner_id !== lawyerId) {
+      notifyTargets.push(office.owner_id);
+    }
+    if (notifyTargets.length > 0) {
+      const sessionNote = parsed.data.next_court_session_date
+        ? ` — الجلسة القادمة: ${parsed.data.next_court_session_date}`
+        : "";
+      await sendNotification({
+        lawyerIds: notifyTargets,
+        officeId: updatedCase.office_id,
+        type: "case_update",
+        title: "تحديث في بيانات القضية",
+        body: `${updatedCase.title}${sessionNote}`,
+        data: { caseId: updatedCase.id, officeId: updatedCase.office_id },
       });
     }
 

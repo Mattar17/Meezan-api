@@ -5,5 +5,11 @@
       "includeFiles": "src/assets/**",
       "maxDuration": 60
     }
-  }
+  },
+  "crons": [
+    {
+      "path": "/api/cron/daily-reminders",
+      "schedule": "0 6 * * *"
+    }
+  ]
 }

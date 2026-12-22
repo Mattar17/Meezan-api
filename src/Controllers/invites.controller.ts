@@ -3,6 +3,7 @@ import crypto from "crypto";
 import logger from "../utils/logger.js";
 import supabase from "../Services/supabaseClient.js";
 import type { IAuthRequest } from "../types/AuthRequest.js";
+import { sendNotification } from "../Services/notificationService.js";
 
 // POST /api/offices/:officeId/invites
 export async function CreateInvite(req: IAuthRequest<{officeId:string}>, res: Response) {
@@ -14,7 +15,7 @@ export async function CreateInvite(req: IAuthRequest<{officeId:string}>, res: Re
     // only the owner can invite
     const { data: office, error: officeError } = await supabase
       .from("offices")
-      .select("id, owner_id")
+      .select("id, owner_id, name")
       .eq("id", officeId)
       .single();
 
@@ -81,6 +82,17 @@ export async function CreateInvite(req: IAuthRequest<{officeId:string}>, res: Re
       return res
         .status(400)
         .json({ success: false, message: "Failed to create invite." });
+    }
+
+    if (existingLawyer?.id) {
+      await sendNotification({
+        lawyerIds: [existingLawyer.id],
+        officeId,
+        type: "invite_received",
+        title: "دعوة جديدة للانضمام لمكتب",
+        body: `تمت دعوتك للانضمام إلى مكتب ${office.name || ""}`.trim(),
+        data: { inviteId: data.id, officeId },
+      });
     }
 
     return res.status(200).json({ success: true, data });
@@ -219,7 +231,7 @@ export async function respondToInvite(req: IAuthRequest, res: Response) {
     // confirm the logged-in lawyer owns the invited email
     const { data: lawyer, error: lawyerError } = await supabase
       .from("lawyers")
-      .select("id, email")
+      .select("id, email, name")
       .eq("id", lawyerId as string)
       .single();
 
@@ -262,6 +274,24 @@ export async function respondToInvite(req: IAuthRequest, res: Response) {
           message: "Invite accepted but failed to join office.",
         });
       }
+    }
+
+    const { data: officeRow } = await supabase
+      .from("offices")
+      .select("owner_id, name")
+      .eq("id", invite.office_id)
+      .single();
+
+    if (officeRow?.owner_id) {
+      const actionLabel = action === "accepted" ? "قبل" : "رفض";
+      await sendNotification({
+        lawyerIds: [officeRow.owner_id],
+        officeId: invite.office_id,
+        type: "invite_responded",
+        title: action === "accepted" ? "تم قبول دعوة الانضمام" : "تم رفض دعوة الانضمام",
+        body: `${lawyer.name || lawyer.email} ${actionLabel} الدعوة للانضمام إلى ${officeRow.name || "المكتب"}`,
+        data: { inviteId: invite.id, officeId: invite.office_id, action },
+      });
     }
 
     return res.status(200).json({ success: true, data: updatedInvite });

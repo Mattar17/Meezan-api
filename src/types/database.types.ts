@@ -10,7 +10,7 @@ export type Database = {
   // Allows to automatically instantiate createClient with right options
   // instead of createClient<Database, { PostgrestVersion: 'XX' }>(URL, KEY)
   __InternalSupabase: {
-    PostgrestVersion: "14.5"
+    PostgrestVersion: "17.1"
   }
   public: {
     Tables: {
@@ -19,6 +19,7 @@ export type Database = {
           key: string
           number_of_downloads: number | null
         }
+        ComputedFields: never
         Insert: {
           key: string
           number_of_downloads?: number | null
@@ -43,6 +44,7 @@ export type Database = {
           updated_at: string
           uploaded_by: string
         }
+        ComputedFields: never
         Insert: {
           category_id: string
           created_at?: string
@@ -93,6 +95,7 @@ export type Database = {
           id: string
           lawyer_id: string
         }
+        ComputedFields: never
         Insert: {
           assigned_at?: string
           case_id: string
@@ -153,6 +156,7 @@ export type Database = {
           title: string
           updated_at: string
         }
+        ComputedFields: never
         Insert: {
           assigned_lawyer_id?: string | null
           case_degree?: string | null
@@ -236,6 +240,7 @@ export type Database = {
           id: string
           name: string
         }
+        ComputedFields: never
         Insert: {
           created_at?: string | null
           id?: string
@@ -270,6 +275,7 @@ export type Database = {
           phone_number: string | null
           updated_at: string | null
         }
+        ComputedFields: never
         Insert: {
           address?: string | null
           client_state?: Database["public"]["Enums"]["client_status"]
@@ -334,6 +340,7 @@ export type Database = {
           template_id: string | null
           title: string
         }
+        ComputedFields: never
         Insert: {
           case_id?: string | null
           client_id?: string | null
@@ -399,6 +406,7 @@ export type Database = {
           role: string
           status: string
         }
+        ComputedFields: never
         Insert: {
           created_at?: string
           email: string
@@ -443,6 +451,7 @@ export type Database = {
           id: number
           name: string
         }
+        ComputedFields: never
         Insert: {
           id?: number
           name: string
@@ -460,6 +469,7 @@ export type Database = {
           content: string
           id: number
         }
+        ComputedFields: never
         Insert: {
           article_number: string
           category_id: number
@@ -490,6 +500,7 @@ export type Database = {
           storage_path: string
           uploaded_at: string | null
         }
+        ComputedFields: never
         Insert: {
           id?: string
           lawyer_id: string
@@ -528,6 +539,7 @@ export type Database = {
           picture_url: string | null
           updated_at: string
         }
+        ComputedFields: never
         Insert: {
           bio?: string | null
           created_at?: string
@@ -566,6 +578,7 @@ export type Database = {
           max_devices: number | null
           plan: string | null
         }
+        ComputedFields: never
         Insert: {
           created_at?: string
           expires_at?: string | null
@@ -586,6 +599,103 @@ export type Database = {
         }
         Relationships: []
       }
+      notification_preferences: {
+        Row: {
+          invite_alerts: boolean
+          lawyer_id: string
+          push_enabled: boolean
+          session_reminders: boolean
+          subscription_alerts: boolean
+          task_reminders: boolean
+          updated_at: string
+        }
+        ComputedFields: never
+        Insert: {
+          invite_alerts?: boolean
+          lawyer_id: string
+          push_enabled?: boolean
+          session_reminders?: boolean
+          subscription_alerts?: boolean
+          task_reminders?: boolean
+          updated_at?: string
+        }
+        Update: {
+          invite_alerts?: boolean
+          lawyer_id?: string
+          push_enabled?: boolean
+          session_reminders?: boolean
+          subscription_alerts?: boolean
+          task_reminders?: boolean
+          updated_at?: string
+        }
+        Relationships: [
+          {
+            foreignKeyName: "notification_preferences_lawyer_id_fkey"
+            columns: ["lawyer_id"]
+            isOneToOne: true
+            referencedRelation: "lawyers"
+            referencedColumns: ["id"]
+          },
+        ]
+      }
+      notifications: {
+        Row: {
+          body: string
+          created_at: string
+          data: NonNullable<Json>
+          dedup_key: string | null
+          id: string
+          is_read: boolean
+          lawyer_id: string
+          office_id: string | null
+          read_at: string | null
+          title: string
+          type: string
+        }
+        ComputedFields: never
+        Insert: {
+          body: string
+          created_at?: string
+          data?: NonNullable<Json>
+          dedup_key?: string | null
+          id?: string
+          is_read?: boolean
+          lawyer_id: string
+          office_id?: string | null
+          read_at?: string | null
+          title: string
+          type: string
+        }
+        Update: {
+          body?: string
+          created_at?: string
+          data?: NonNullable<Json>
+          dedup_key?: string | null
+          id?: string
+          is_read?: boolean
+          lawyer_id?: string
+          office_id?: string | null
+          read_at?: string | null
+          title?: string
+          type?: string
+        }
+        Relationships: [
+          {
+            foreignKeyName: "notifications_lawyer_id_fkey"
+            columns: ["lawyer_id"]
+            isOneToOne: false
+            referencedRelation: "lawyers"
+            referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "notifications_office_id_fkey"
+            columns: ["office_id"]
+            isOneToOne: false
+            referencedRelation: "offices"
+            referencedColumns: ["id"]
+          },
+        ]
+      }
       office_members: {
         Row: {
           id: string
@@ -594,6 +704,7 @@ export type Database = {
           office_id: string
           role: string
         }
+        ComputedFields: never
         Insert: {
           id?: string
           joined_at?: string
@@ -637,6 +748,7 @@ export type Database = {
           phone: string | null
           updated_at: string
         }
+        ComputedFields: never
         Insert: {
           address?: string | null
           created_at?: string
@@ -678,6 +790,7 @@ export type Database = {
           is_used: boolean | null
           lawyer_id: string
         }
+        ComputedFields: never
         Insert: {
           code: string
           created_at?: string | null
@@ -714,6 +827,7 @@ export type Database = {
           status: string
           subscription_type: string
         }
+        ComputedFields: never
         Insert: {
           amount: number
           created_at?: string
@@ -742,6 +856,48 @@ export type Database = {
           },
         ]
       }
+      push_tokens: {
+        Row: {
+          created_at: string
+          device_name: string | null
+          expo_push_token: string
+          id: string
+          is_active: boolean
+          lawyer_id: string
+          platform: string
+          updated_at: string
+        }
+        ComputedFields: never
+        Insert: {
+          created_at?: string
+          device_name?: string | null
+          expo_push_token: string
+          id?: string
+          is_active?: boolean
+          lawyer_id: string
+          platform: string
+          updated_at?: string
+        }
+        Update: {
+          created_at?: string
+          device_name?: string | null
+          expo_push_token?: string
+          id?: string
+          is_active?: boolean
+          lawyer_id?: string
+          platform?: string
+          updated_at?: string
+        }
+        Relationships: [
+          {
+            foreignKeyName: "push_tokens_lawyer_id_fkey"
+            columns: ["lawyer_id"]
+            isOneToOne: false
+            referencedRelation: "lawyers"
+            referencedColumns: ["id"]
+          },
+        ]
+      }
       subscription_requests: {
         Row: {
           created_at: string | null
@@ -752,6 +908,7 @@ export type Database = {
           status: Database["public"]["Enums"]["verification_statuses"] | null
           updated_at: string | null
         }
+        ComputedFields: never
         Insert: {
           created_at?: string | null
           id?: string
@@ -794,6 +951,7 @@ export type Database = {
           subscription_type: string
           updated_at: string | null
         }
+        ComputedFields: never
         Insert: {
           created_at?: string | null
           current_period_end: string
@@ -842,6 +1000,7 @@ export type Database = {
           office_id: string
           title: string
         }
+        ComputedFields: never
         Insert: {
           assigned_lawyer_id?: string | null
           case_id?: string | null
@@ -896,6 +1055,7 @@ export type Database = {
           name: string
           updated_at: string | null
         }
+        ComputedFields: never
         Insert: {
           created_at?: string | null
           description?: string | null
@@ -926,6 +1086,7 @@ export type Database = {
           template_type: string | null
           title: string
         }
+        ComputedFields: never
         Insert: {
           category_id?: string | null
           created_at?: string
@@ -977,6 +1138,7 @@ export type Database = {
           machine_id: string | null
           type: string
         }
+        ComputedFields: never
         Insert: {
           created_at?: string
           expires_at?: string
@@ -1002,6 +1164,7 @@ export type Database = {
           license_id: number | null
           machine_id: string | null
         }
+        ComputedFields: never
         Insert: {
           activated_at?: string | null
           created_at?: string
@@ -1037,6 +1200,7 @@ export type Database = {
           token_hash: string
           user_id: string | null
         }
+        ComputedFields: never
         Insert: {
           created_at?: string | null
           expires_at: string
@@ -1073,6 +1237,7 @@ export type Database = {
           status: Database["public"]["Enums"]["verification_statuses"] | null
           updated_at: string | null
         }
+        ComputedFields: never
         Insert: {
           created_at?: string | null
           id?: string

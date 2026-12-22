@@ -2,6 +2,7 @@ import type { Request, Response } from "express";
 import CreateIntention, { PlanType } from "../Services/CreatePaymentIntention.js";
 import supabase from "../Services/supabaseClient.js";
 import logger from "../utils/logger.js";
+import { sendNotification } from "../Services/notificationService.js";
 import { IAuthRequest } from "../types/AuthRequest.js";
 import _ from "underscore";
 import queryString from "query-string";
@@ -229,6 +230,14 @@ export async function handlePaymentWebhook(req: Request, res: Response) {
         return res.status(500).json({ success: false, message: "Error creating subscription" });
       }
     }
+
+    await sendNotification({
+      lawyerIds: [pendingOrder.lawyer_id],
+      type: "payment",
+      title: "تم تفعيل اشتراكك بنجاح",
+      body: `تم تأكيد الدفع وتفعيل باقة (${planType}) بنجاح.`,
+      data: { orderId, planType },
+    });
 
     return res.status(200).json({
       success: true,
